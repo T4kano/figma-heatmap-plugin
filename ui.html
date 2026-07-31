@@ -1,0 +1,79 @@
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/thomas-lowry/figma-plugin-ds/dist/figma-plugin-ds.css">
+
+<style>
+  body {
+    padding: 1em;
+  }
+
+  input {
+    display: block;
+  }
+</style>
+
+<div>
+  <label for="inoise">Inoise</label>
+  <textarea id="inoise" placeholder="Inoise" class="textarea" rows="4"></textarea>
+  <button id="calc" class="button button--primary">Calcular</button>
+</div>
+
+<script>
+  document.getElementById('calc').addEventListener('click', (e) => {
+    parent.postMessage({ pluginMessage: { type: 'CALC' } }, '*')
+  })
+
+  document.getElementById('inoise').addEventListener('keydown', (e) => {
+    if (e.key == 'Enter') {
+      // e.preventDefault()
+      const input = e.target.value
+      if (!input) return
+
+      const payload = input.split('\n').filter(Boolean).map(line => {
+        const [_, index, value] = line.split('\t')
+
+        if (!index || !value) return
+
+        const r = value & 255
+        const g = (value >> 8) & 255
+        const b = (value >> 16) & 255
+
+        const hex = () => {
+          return `#${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()}`
+        }
+
+        return {
+          value: parseInt(index),
+          hex: hex(),
+          r, g, b
+        }
+      })
+
+      e.target.value = ''
+
+      parent.postMessage({ pluginMessage: { type: 'INOISE', payload } }, '*')
+    }
+  })
+
+  window.onmessage = async (event) => {
+    const msg = event.data.pluginMessage
+
+    if (msg.type !== 'PROCESS_IMAGE') return
+
+    const blob = new Blob([msg.image])
+    const bitmap = await createImageBitmap(blob)
+    const canvas = document.createElement('canvas')
+
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(bitmap, 0, 0)
+    console.log(msg)
+
+    // const px = msg.markers[0].x - msg.imageBounds.x
+    // const py = msg.markers[0].y - msg.imageBounds.y
+
+    // const pixel = ctx.getImageData(px, py, 1, 1).data
+
+    // console.log(pixel)
+  }
+</script>
