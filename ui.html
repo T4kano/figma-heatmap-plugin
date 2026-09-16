@@ -1,79 +1,626 @@
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/thomas-lowry/figma-plugin-ds/dist/figma-plugin-ds.css">
-
+<!-- Iframe context: owns the DOM, the color table UI and the pixel sampling. -->
 <style>
+  * { box-sizing: border-box; }
+
   body {
-    padding: 1em;
+    margin: 0;
+    padding: 12px;
+    font: 11px/1.4 Inter, -apple-system, sans-serif;
+    color: #333;
   }
 
-  input {
-    display: block;
+  h2 {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: #777;
+    margin: 0 0 8px;
   }
+
+  section + section { margin-top: 18px; }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 0;
+    border-bottom: 1px solid #f0f0f0;
+  }
+
+  .row input[type=color] {
+    width: 28px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid #ddd;
+    border-radius: 3px;
+    background: none;
+    cursor: pointer;
+  }
+
+  .row input[type=text],
+  .row input[type=number] {
+    height: 24px;
+    border: 1px solid #ddd;
+    border-radius: 3px;
+    padding: 0 6px;
+    font: inherit;
+  }
+
+  .row input.hex { width: 78px; text-transform: uppercase; }
+  .row input.value { width: 64px; }
+  .row .spacer { flex: 1; }
+
+  button {
+    height: 26px;
+    padding: 0 10px;
+    border: 1px solid #ddd;
+    border-radius: 4px;
+    background: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  button:hover { background: #f5f5f5; }
+
+  button.primary {
+    background: #18a0fb;
+    border-color: #18a0fb;
+    color: #fff;
+    width: 100%;
+    height: 32px;
+    font-weight: 600;
+  }
+
+  button.primary:hover { background: #0d8ee0; }
+  button.icon { width: 26px; padding: 0; color: #888; }
+  button:disabled { opacity: .5; cursor: default; }
+
+  .toolbar { display: flex; gap: 6px; margin-top: 8px; }
+  .toolbar .spacer { flex: 1; }
+
+  .empty { color: #999; padding: 8px 0; }
+
+  .hint { color: #777; margin-bottom: 8px; }
+
+  #status {
+    margin-top: 8px;
+    padding: 8px;
+    border-radius: 4px;
+    background: #f5f5f5;
+    white-space: pre-wrap;
+  }
+
+  #status.error { background: #ffe8e6; color: #b3261e; }
+  #status.success { background: #e7f7ec; color: #14682f; }
+  #status.warn { background: #fff4e0; color: #8a5300; }
+  #status:empty { display: none; }
+
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: #777; }
+
+  .field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .field label { flex: 1; }
+
+  .field input {
+    width: 90px;
+    height: 24px;
+    border: 1px solid #ddd;
+    border-radius: 3px;
+    padding: 0 6px;
+    font: inherit;
+  }
+
+  dialog { border: 1px solid #ddd; border-radius: 6px; padding: 12px; }
+  dialog textarea { width: 320px; height: 140px; font: 11px/1.4 monospace; }
 </style>
 
-<div>
-  <label for="inoise">Inoise</label>
-  <textarea id="inoise" placeholder="Inoise" class="textarea" rows="4"></textarea>
-  <button id="calc" class="button button--primary">Calcular</button>
-</div>
+<section>
+  <h2>Processamento</h2>
+  <div class="hint">Selecione um frame contendo o mapa de calor e os pontos.</div>
+  <button id="calc" class="primary">Calcular mapa de calor</button>
+  <div id="status"></div>
+
+  <details>
+    <summary>Opções avançadas</summary>
+    <div class="field">
+      <label for="dotName">Nome dos pontos</label>
+      <input id="dotName" type="text" />
+    </div>
+    <div class="field">
+      <label for="sampleRadius">Raio de amostragem (px)</label>
+      <input id="sampleRadius" type="number" min="0" step="1" />
+    </div>
+    <div class="field">
+      <label for="tolerance">Tolerância de cor</label>
+      <input id="tolerance" type="number" min="0" step="1" />
+    </div>
+  </details>
+</section>
+
+<section>
+  <h2>Tabela de cores</h2>
+  <div id="table"></div>
+  <div class="toolbar">
+    <button id="add">+ Adicionar cor</button>
+    <button id="import">Importar</button>
+    <button id="legend">Gerar legenda</button>
+    <span class="spacer"></span>
+    <button id="clear">Limpar</button>
+  </div>
+</section>
+
+<dialog id="importDialog">
+  <div class="hint">Cole as linhas no formato <code>ignorado[TAB]valor[TAB]cor empacotada</code>.</div>
+  <textarea id="importText"></textarea>
+  <div class="toolbar">
+    <span class="spacer"></span>
+    <button id="importCancel">Cancelar</button>
+    <button id="importConfirm" class="primary" style="width:auto">Importar</button>
+  </div>
+</dialog>
 
 <script>
-  document.getElementById('calc').addEventListener('click', (e) => {
+  const DEFAULT_SETTINGS = { dotName: 'dot', sampleRadius: 5, tolerance: 40 }
+
+  let colors = []
+  let settings = { ...DEFAULT_SETTINGS }
+
+  const tableEl = document.getElementById('table')
+  const statusEl = document.getElementById('status')
+  const calcButton = document.getElementById('calc')
+  const importDialog = document.getElementById('importDialog')
+  const settingInputs = {
+    dotName: document.getElementById('dotName'),
+    sampleRadius: document.getElementById('sampleRadius'),
+    tolerance: document.getElementById('tolerance'),
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Color table UI                                                         */
+  /* ---------------------------------------------------------------------- */
+
+  function normalizeHex(input) {
+    const value = String(input || '').trim().replace(/^#/, '')
+
+    if (/^[0-9a-fA-F]{3}$/.test(value)) {
+      return '#' + value.split('').map(c => c + c).join('').toUpperCase()
+    }
+
+    return /^[0-9a-fA-F]{6}$/.test(value) ? '#' + value.toUpperCase() : null
+  }
+
+  function renderTable() {
+    tableEl.innerHTML = ''
+
+    if (!colors.length) {
+      const empty = document.createElement('div')
+      empty.className = 'empty'
+      empty.textContent = 'Nenhuma cor cadastrada.'
+      tableEl.appendChild(empty)
+      return
+    }
+
+    colors.forEach((entry, index) => {
+      const row = document.createElement('div')
+      row.className = 'row'
+
+      const picker = document.createElement('input')
+      picker.type = 'color'
+      picker.value = entry.hex
+
+      const hex = document.createElement('input')
+      hex.type = 'text'
+      hex.className = 'hex'
+      hex.value = entry.hex
+
+      const value = document.createElement('input')
+      value.type = 'number'
+      value.className = 'value'
+      value.step = 'any'
+      value.value = entry.value
+
+      picker.addEventListener('input', () => {
+        colors[index].hex = picker.value.toUpperCase()
+        hex.value = colors[index].hex
+        save()
+      })
+
+      hex.addEventListener('change', () => {
+        const normalized = normalizeHex(hex.value)
+
+        if (!normalized) {
+          hex.value = colors[index].hex
+          setStatus('error', 'Cor inválida. Use o formato #RRGGBB.')
+          return
+        }
+
+        colors[index].hex = normalized
+        hex.value = normalized
+        picker.value = normalized
+        save()
+      })
+
+      value.addEventListener('change', () => {
+        const parsed = Number(value.value)
+
+        if (!Number.isFinite(parsed)) {
+          value.value = colors[index].value
+          setStatus('error', 'Valor inválido. Informe um número.')
+          return
+        }
+
+        colors[index].value = parsed
+        save()
+      })
+
+      const remove = document.createElement('button')
+      remove.className = 'icon'
+      remove.textContent = '×'
+      remove.title = 'Remover'
+      remove.addEventListener('click', () => {
+        colors.splice(index, 1)
+        renderTable()
+        save()
+      })
+
+      const up = document.createElement('button')
+      up.className = 'icon'
+      up.textContent = '↑'
+      up.title = 'Mover para cima'
+      up.disabled = index === 0
+      up.addEventListener('click', () => move(index, index - 1))
+
+      const down = document.createElement('button')
+      down.className = 'icon'
+      down.textContent = '↓'
+      down.title = 'Mover para baixo'
+      down.disabled = index === colors.length - 1
+      down.addEventListener('click', () => move(index, index + 1))
+
+      const spacer = document.createElement('span')
+      spacer.className = 'spacer'
+
+      row.append(picker, hex, value, spacer, up, down, remove)
+      tableEl.appendChild(row)
+    })
+  }
+
+  function move(from, to) {
+    if (to < 0 || to >= colors.length) return
+
+    const [entry] = colors.splice(from, 1)
+    colors.splice(to, 0, entry)
+    renderTable()
+    save()
+  }
+
+  function save() {
+    parent.postMessage({ pluginMessage: { type: 'SAVE_STATE', payload: { colors, settings } } }, '*')
+  }
+
+  function setStatus(kind, message) {
+    statusEl.className = kind || ''
+    statusEl.textContent = message || ''
+  }
+
+  document.getElementById('add').addEventListener('click', () => {
+    const last = colors[colors.length - 1]
+    colors.push({ hex: '#FF0000', value: last ? Number(last.value) + 1 : 0 })
+    renderTable()
+    save()
+  })
+
+  document.getElementById('clear').addEventListener('click', () => {
+    colors = []
+    renderTable()
+    save()
+    setStatus('', 'Tabela limpa.')
+  })
+
+  document.getElementById('legend').addEventListener('click', () => {
+    if (!colors.length) {
+      setStatus('error', 'Cadastre pelo menos uma cor antes de gerar a legenda.')
+      return
+    }
+
+    parent.postMessage({ pluginMessage: { type: 'BUILD_LEGEND' } }, '*')
+  })
+
+  document.getElementById('import').addEventListener('click', () => importDialog.showModal())
+  document.getElementById('importCancel').addEventListener('click', () => importDialog.close())
+
+  document.getElementById('importConfirm').addEventListener('click', () => {
+    const text = document.getElementById('importText').value
+    const imported = parseLegacyTable(text)
+
+    importDialog.close()
+    document.getElementById('importText').value = ''
+
+    if (!imported.length) {
+      setStatus('error', 'Nenhuma linha válida encontrada.')
+      return
+    }
+
+    colors = imported
+    renderTable()
+    save()
+    setStatus('success', `${imported.length} cor(es) importada(s).`)
+  })
+
+  /**
+   * Legacy format: "<ignored>\t<value>\t<packed>", where <packed> is a
+   * little-endian 0xBBGGRR integer.
+   */
+  function parseLegacyTable(text) {
+    return String(text || '')
+      .split('\n')
+      .map(line => line.split('\t'))
+      .filter(parts => parts.length >= 3)
+      .map(parts => {
+        const value = Number(parts[1])
+        const packed = Number(parts[2])
+
+        if (!Number.isFinite(value) || !Number.isFinite(packed)) return null
+
+        const r = packed & 255
+        const g = (packed >> 8) & 255
+        const b = (packed >> 16) & 255
+        const hex = '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()
+
+        return { hex, value }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.value - a.value)
+  }
+
+  Object.keys(settingInputs).forEach(key => {
+    settingInputs[key].addEventListener('change', () => {
+      const raw = settingInputs[key].value
+
+      if (key === 'dotName') {
+        settings.dotName = String(raw).trim() || DEFAULT_SETTINGS.dotName
+      } else {
+        const parsed = Number(raw)
+        settings[key] = Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_SETTINGS[key]
+      }
+
+      settingInputs[key].value = settings[key]
+      save()
+    })
+  })
+
+  calcButton.addEventListener('click', () => {
+    if (!colors.length) {
+      setStatus('error', 'Cadastre pelo menos uma cor antes de calcular.')
+      return
+    }
+
+    calcButton.disabled = true
+    setStatus('', 'Processando…')
     parent.postMessage({ pluginMessage: { type: 'CALC' } }, '*')
   })
 
-  document.getElementById('inoise').addEventListener('keydown', (e) => {
-    if (e.key == 'Enter') {
-      // e.preventDefault()
-      const input = e.target.value
-      if (!input) return
+  /* ---------------------------------------------------------------------- */
+  /* Pixel sampling                                                         */
+  /* ---------------------------------------------------------------------- */
 
-      const payload = input.split('\n').filter(Boolean).map(line => {
-        const [_, index, value] = line.split('\t')
+  /**
+   * Maps the rendered rectangle in canvas space onto the source bitmap.
+   *
+   * Figma draws an image paint into the node's box according to `scaleMode`:
+   *   FILL    — uniform scale = max(boxW/bmpW, boxH/bmpH), centered, cropped
+   *   FIT     — uniform scale = min(boxW/bmpW, boxH/bmpH), centered, letterboxed
+   *   CROP    — approximated as a stretch (its imageTransform is not sent)
+   *   others  — non-uniform stretch, one scale factor per axis
+   *
+   * Returns the affine mapping canvas → bitmap as
+   *   bitmapX = (canvasX - bounds.x - offsetX) / scaleX
+   *   bitmapY = (canvasY - bounds.y - offsetY) / scaleY
+   * where scaleX/scaleY are bitmap-pixels-per-canvas-pixel inverted, i.e. the
+   * size of one bitmap pixel measured in canvas units.
+   */
+  function buildProjection(bounds, bitmap, scaleMode) {
+    const sx = bounds.width / bitmap.width
+    const sy = bounds.height / bitmap.height
 
-        if (!index || !value) return
+    if (scaleMode === 'FILL' || scaleMode === 'FIT') {
+      const scale = scaleMode === 'FILL' ? Math.max(sx, sy) : Math.min(sx, sy)
+      const drawnWidth = bitmap.width * scale
+      const drawnHeight = bitmap.height * scale
 
-        const r = value & 255
-        const g = (value >> 8) & 255
-        const b = (value >> 16) & 255
-
-        const hex = () => {
-          return `#${[r, g, b].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()}`
-        }
-
-        return {
-          value: parseInt(index),
-          hex: hex(),
-          r, g, b
-        }
-      })
-
-      e.target.value = ''
-
-      parent.postMessage({ pluginMessage: { type: 'INOISE', payload } }, '*')
+      return {
+        scaleX: scale,
+        scaleY: scale,
+        offsetX: (bounds.width - drawnWidth) / 2,
+        offsetY: (bounds.height - drawnHeight) / 2,
+      }
     }
-  })
+
+    return { scaleX: sx, scaleY: sy, offsetX: 0, offsetY: 0 }
+  }
+
+  function toBitmapPoint(marker, bounds, projection) {
+    return {
+      x: (marker.x - bounds.x - projection.offsetX) / projection.scaleX,
+      y: (marker.y - bounds.y - projection.offsetY) / projection.scaleY,
+    }
+  }
+
+  /**
+   * Samples a disc around the center and returns the dominant color.
+   *
+   * Pixels are bucketed into a coarse 16-level-per-channel grid so that
+   * antialiasing and JPEG ringing collapse onto the underlying flat color;
+   * the winning bucket is then averaged to recover an accurate value.
+   * Transparent pixels (alpha < 128) are discarded.
+   */
+  function sampleDominantColor(ctx, center, radius, bitmap) {
+    const minX = Math.max(0, Math.floor(center.x - radius))
+    const maxX = Math.min(bitmap.width - 1, Math.ceil(center.x + radius))
+    const minY = Math.max(0, Math.floor(center.y - radius))
+    const maxY = Math.min(bitmap.height - 1, Math.ceil(center.y + radius))
+
+    if (maxX < minX || maxY < minY) return null
+
+    const width = maxX - minX + 1
+    const height = maxY - minY + 1
+    const data = ctx.getImageData(minX, minY, width, height).data
+    const buckets = new Map()
+    const radiusSq = radius * radius
+
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const dx = minX + x + 0.5 - center.x
+        const dy = minY + y + 0.5 - center.y
+
+        if (radius > 0 && dx * dx + dy * dy > radiusSq) continue
+
+        const i = (y * width + x) * 4
+
+        if (data[i + 3] < 128) continue
+
+        const r = data[i]
+        const g = data[i + 1]
+        const b = data[i + 2]
+        const key = (r >> 4) * 256 + (g >> 4) * 16 + (b >> 4)
+        const bucket = buckets.get(key)
+
+        if (bucket) {
+          bucket.count++
+          bucket.r += r
+          bucket.g += g
+          bucket.b += b
+        } else {
+          buckets.set(key, { count: 1, r, g, b })
+        }
+      }
+    }
+
+    let winner = null
+
+    buckets.forEach(bucket => {
+      if (!winner || bucket.count > winner.count) winner = bucket
+    })
+
+    if (!winner) return null
+
+    return {
+      r: Math.round(winner.r / winner.count),
+      g: Math.round(winner.g / winner.count),
+      b: Math.round(winner.b / winner.count),
+    }
+  }
+
+  function hexToRgb(hex) {
+    return {
+      r: parseInt(hex.slice(1, 3), 16),
+      g: parseInt(hex.slice(3, 5), 16),
+      b: parseInt(hex.slice(5, 7), 16),
+    }
+  }
+
+  /** Nearest table entry by euclidean distance in RGB, within `tolerance`. */
+  function matchColor(sampled, table, tolerance) {
+    let best = null
+    let bestDistance = Infinity
+
+    for (const entry of table) {
+      const rgb = hexToRgb(entry.hex)
+      const dr = rgb.r - sampled.r
+      const dg = rgb.g - sampled.g
+      const db = rgb.b - sampled.b
+      const distance = Math.sqrt(dr * dr + dg * dg + db * db)
+
+      if (distance < bestDistance) {
+        bestDistance = distance
+        best = entry
+      }
+    }
+
+    return best && bestDistance <= tolerance ? best : null
+  }
 
   window.onmessage = async (event) => {
-    const msg = event.data.pluginMessage
+    const msg = event.data && event.data.pluginMessage
+    if (!msg) return
+
+    if (msg.type === 'INIT') {
+      colors = Array.isArray(msg.colors) ? msg.colors : []
+      settings = { ...DEFAULT_SETTINGS, ...msg.settings }
+
+      Object.keys(settingInputs).forEach(key => {
+        settingInputs[key].value = settings[key]
+      })
+
+      renderTable()
+      return
+    }
+
+    if (msg.type === 'STATUS') {
+      calcButton.disabled = false
+      setStatus(msg.kind, [msg.message].concat(msg.details || []).join('\n'))
+      return
+    }
 
     if (msg.type !== 'PROCESS_IMAGE') return
 
-    const blob = new Blob([msg.image])
-    const bitmap = await createImageBitmap(blob)
+    try {
+      await processImage(msg)
+    } catch (error) {
+      calcButton.disabled = false
+      setStatus('error', 'Falha ao processar a imagem: ' + error.message)
+    }
+  }
+
+  async function processImage(msg) {
+    const bitmap = await createImageBitmap(new Blob([msg.image]))
     const canvas = document.createElement('canvas')
 
     canvas.width = bitmap.width
     canvas.height = bitmap.height
 
-    const ctx = canvas.getContext('2d')
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })
     ctx.drawImage(bitmap, 0, 0)
-    console.log(msg)
 
-    // const px = msg.markers[0].x - msg.imageBounds.x
-    // const py = msg.markers[0].y - msg.imageBounds.y
+    const projection = buildProjection(msg.imageBounds, bitmap, msg.scaleMode)
+    const tolerance = Number(msg.settings.tolerance)
+    // The radius is given in canvas units; convert it to bitmap pixels.
+    const radius = Math.max(1, Number(msg.settings.sampleRadius) / projection.scaleX)
 
-    // const pixel = ctx.getImageData(px, py, 1, 1).data
+    const results = msg.markers.map(marker => {
+      const point = toBitmapPoint(marker, msg.imageBounds, projection)
 
-    // console.log(pixel)
+      if (point.x < 0 || point.y < 0 || point.x >= bitmap.width || point.y >= bitmap.height) {
+        return { id: marker.id, value: null, error: 'ponto fora dos limites da imagem' }
+      }
+
+      const sampled = sampleDominantColor(ctx, point, radius, bitmap)
+
+      if (!sampled) {
+        return { id: marker.id, value: null, error: 'nenhum pixel válido na região amostrada' }
+      }
+
+      const match = matchColor(sampled, msg.colors, tolerance)
+
+      if (!match) {
+        return { id: marker.id, value: null, error: 'cor sem correspondência na tabela' }
+      }
+
+      return { id: marker.id, value: match.value }
+    })
+
+    const matched = results.filter(result => result.value !== null).length
+    setStatus('', `Amostrados ${results.length} ponto(s), ${matched} com correspondência. Aplicando…`)
+
+    parent.postMessage({ pluginMessage: { type: 'APPLY_RESULTS', payload: results } }, '*')
   }
+
+  renderTable()
+  parent.postMessage({ pluginMessage: { type: 'UI_READY' } }, '*')
 </script>
