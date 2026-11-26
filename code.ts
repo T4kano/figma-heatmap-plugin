@@ -13,7 +13,7 @@ type Settings = {
   dotName: string
   /** Sampling radius, in canvas pixels, around each dot center */
   sampleRadius: number
-  /** Max RGB euclidean distance accepted when matching a sampled color */
+  /** Max RGB euclidean distance accepted between a pixel and the color ramp */
   tolerance: number
 }
 
@@ -33,7 +33,7 @@ const STORAGE_KEY = 'heatmap.state.v1'
 const VALUE_TEXT_NAME = 'HeatmapValue'
 const VALUE_TEXT_TAG = 'heatmapValueText'
 const FONT: FontName = { family: 'Inter', style: 'Bold' }
-const FONT_SIZE = 26
+const FONT_SIZE = 28
 
 const LEGEND_FRAME_NAME = 'legenda'
 const LEGEND_TEXT_NAME = 'LegendValue'
@@ -435,7 +435,7 @@ async function handleBuildLegend() {
     const text = figma.createText()
     text.name = LEGEND_TEXT_NAME
     text.setPluginData(LEGEND_TAG, '1')
-    text.fontName = FONT
+    text.fontName = { family: 'Inter', style: 'Medium' }
     text.fontSize = LEGEND_FONT_SIZE
     text.characters = formatValue(entry.value)
     frame.appendChild(text)

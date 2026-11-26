@@ -145,7 +145,6 @@
 
 <section>
   <h2>Tabela de cores</h2>
-  <div id="table"></div>
   <div class="toolbar">
     <button id="add">+ Adicionar cor</button>
     <button id="import">Importar</button>
@@ -153,6 +152,7 @@
     <span class="spacer"></span>
     <button id="clear">Limpar</button>
   </div>
+  <div id="table"></div>
 </section>
 
 <dialog id="importDialog">
@@ -453,25 +453,24 @@
   }
 
   /**
-   * Samples a disc around the center and returns the dominant color.
+   * Reads the opaque pixels of a disc around the center.
    *
-   * Pixels are bucketed into a coarse 16-level-per-channel grid so that
-   * antialiasing and JPEG ringing collapse onto the underlying flat color;
-   * the winning bucket is then averaged to recover an accurate value.
-   * Transparent pixels (alpha < 128) are discarded.
+   * A pixel belongs to the disc when its center (x + 0.5, y + 0.5) lies within
+   * `radius` of the sampling point. Transparent pixels (alpha < 128) are
+   * discarded. Returns a flat [r, g, b, r, g, b, ...] array.
    */
-  function sampleDominantColor(ctx, center, radius, bitmap) {
+  function readDisc(ctx, center, radius, bitmap) {
     const minX = Math.max(0, Math.floor(center.x - radius))
     const maxX = Math.min(bitmap.width - 1, Math.ceil(center.x + radius))
     const minY = Math.max(0, Math.floor(center.y - radius))
     const maxY = Math.min(bitmap.height - 1, Math.ceil(center.y + radius))
+    const pixels = []
 
-    if (maxX < minX || maxY < minY) return null
+    if (maxX < minX || maxY < minY) return pixels
 
     const width = maxX - minX + 1
     const height = maxY - minY + 1
     const data = ctx.getImageData(minX, minY, width, height).data
-    const buckets = new Map()
     const radiusSq = radius * radius
 
     for (let y = 0; y < height; y++) {
@@ -479,42 +478,17 @@
         const dx = minX + x + 0.5 - center.x
         const dy = minY + y + 0.5 - center.y
 
-        if (radius > 0 && dx * dx + dy * dy > radiusSq) continue
+        if (dx * dx + dy * dy > radiusSq) continue
 
         const i = (y * width + x) * 4
 
         if (data[i + 3] < 128) continue
 
-        const r = data[i]
-        const g = data[i + 1]
-        const b = data[i + 2]
-        const key = (r >> 4) * 256 + (g >> 4) * 16 + (b >> 4)
-        const bucket = buckets.get(key)
-
-        if (bucket) {
-          bucket.count++
-          bucket.r += r
-          bucket.g += g
-          bucket.b += b
-        } else {
-          buckets.set(key, { count: 1, r, g, b })
-        }
+        pixels.push(data[i], data[i + 1], data[i + 2])
       }
     }
 
-    let winner = null
-
-    buckets.forEach(bucket => {
-      if (!winner || bucket.count > winner.count) winner = bucket
-    })
-
-    if (!winner) return null
-
-    return {
-      r: Math.round(winner.r / winner.count),
-      g: Math.round(winner.g / winner.count),
-      b: Math.round(winner.b / winner.count),
-    }
+    return pixels
   }
 
   function hexToRgb(hex) {
@@ -525,25 +499,114 @@
     }
   }
 
-  /** Nearest table entry by euclidean distance in RGB, within `tolerance`. */
-  function matchColor(sampled, table, tolerance) {
-    let best = null
-    let bestDistance = Infinity
+  function rgbToHex(rgb) {
+    return '#' + [rgb.r, rgb.g, rgb.b].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase()
+  }
 
-    for (const entry of table) {
-      const rgb = hexToRgb(entry.hex)
-      const dr = rgb.r - sampled.r
-      const dg = rgb.g - sampled.g
-      const db = rgb.b - sampled.b
-      const distance = Math.sqrt(dr * dr + dg * dg + db * db)
+  /**
+   * The table describes stops of a continuous gradient. Sorted by value, each
+   * pair of consecutive stops becomes a straight segment in RGB space; the
+   * chain of segments is the "ramp" every heatmap color is expected to lie on.
+   */
+  function buildRamp(table) {
+    return table
+      .map(entry => ({ ...hexToRgb(entry.hex), value: Number(entry.value) }))
+      .sort((a, b) => a.value - b.value)
+  }
 
-      if (distance < bestDistance) {
-        bestDistance = distance
-        best = entry
+  /**
+   * Projects a color onto the ramp.
+   *
+   * For a segment A→B, the closest point to color P is A + t·(B − A) with
+   *   t = clamp(((P − A) · (B − A)) / |B − A|², 0, 1)
+   * and the value there is A.value + t·(B.value − A.value). The segment with
+   * the smallest distance wins. At t = 0 or t = 1 the stop's own value is
+   * returned untouched, so a color equal to a stop yields exactly its value.
+   *
+   * `distance` is how far the color sits from the ramp, which is what the
+   * tolerance is checked against: any color along the gradient passes, colors
+   * off the gradient (labels, lines, background) do not.
+   */
+  function projectOnRamp(r, g, b, ramp) {
+    let value = null
+    let distanceSq = Infinity
+
+    for (let i = 0; i < ramp.length; i++) {
+      const a = ramp[i]
+      const next = ramp[i + 1] || a
+      const abR = next.r - a.r
+      const abG = next.g - a.g
+      const abB = next.b - a.b
+      const lengthSq = abR * abR + abG * abG + abB * abB
+
+      let t = 0
+
+      if (lengthSq > 0) {
+        t = ((r - a.r) * abR + (g - a.g) * abG + (b - a.b) * abB) / lengthSq
+        t = Math.max(0, Math.min(1, t))
+      }
+
+      const dr = a.r + t * abR - r
+      const dg = a.g + t * abG - g
+      const db = a.b + t * abB - b
+      const dSq = dr * dr + dg * dg + db * db
+
+      if (dSq < distanceSq) {
+        distanceSq = dSq
+        value = t === 0 ? a.value : t === 1 ? next.value : a.value + t * (next.value - a.value)
       }
     }
 
-    return best && bestDistance <= tolerance ? best : null
+    return { value, distance: Math.sqrt(distanceSq) }
+  }
+
+  /**
+   * Interpolated value for a disc of pixels.
+   *
+   * Each pixel is projected onto the ramp on its own; pixels farther than
+   * `tolerance` from the ramp are not heatmap colors and are left out. The
+   * result is the mean value of the remaining pixels, which averages out
+   * compression noise. Projecting per pixel (instead of projecting the mean
+   * color) keeps foreign pixels from dragging the result off the ramp.
+   *
+   * The reading is accepted only when the on-ramp pixels are at least half of
+   * the disc — otherwise the point is mostly sitting on something else. In that
+   * case `value` is null and `mean`/`meanDistance` describe what was seen.
+   */
+  function sampleValue(pixels, ramp, tolerance) {
+    const total = pixels.length / 3
+    let onRamp = 0
+    let valueSum = 0
+    let sumR = 0
+    let sumG = 0
+    let sumB = 0
+
+    for (let i = 0; i < pixels.length; i += 3) {
+      const projected = projectOnRamp(pixels[i], pixels[i + 1], pixels[i + 2], ramp)
+
+      sumR += pixels[i]
+      sumG += pixels[i + 1]
+      sumB += pixels[i + 2]
+
+      if (projected.distance <= tolerance) {
+        onRamp++
+        valueSum += projected.value
+      }
+    }
+
+    const mean = {
+      r: Math.round(sumR / total),
+      g: Math.round(sumG / total),
+      b: Math.round(sumB / total),
+    }
+
+    return {
+      value: onRamp > 0 && onRamp * 2 >= total ? valueSum / onRamp : null,
+      onRamp,
+      total,
+      mean,
+      meanDistance: projectOnRamp(mean.r, mean.g, mean.b, ramp).distance,
+    }
   }
 
   window.onmessage = async (event) => {
@@ -590,6 +653,7 @@
 
     const projection = buildProjection(msg.imageBounds, bitmap, msg.scaleMode)
     const tolerance = Number(msg.settings.tolerance)
+    const ramp = buildRamp(msg.colors)
     // The radius is given in canvas units; convert it to bitmap pixels.
     const radius = Math.max(1, Number(msg.settings.sampleRadius) / projection.scaleX)
 
@@ -600,19 +664,26 @@
         return { id: marker.id, value: null, error: 'ponto fora dos limites da imagem' }
       }
 
-      const sampled = sampleDominantColor(ctx, point, radius, bitmap)
+      const pixels = readDisc(ctx, point, radius, bitmap)
 
-      if (!sampled) {
+      if (!pixels.length) {
         return { id: marker.id, value: null, error: 'nenhum pixel válido na região amostrada' }
       }
 
-      const match = matchColor(sampled, msg.colors, tolerance)
+      const sample = sampleValue(pixels, ramp, tolerance)
 
-      if (!match) {
-        return { id: marker.id, value: null, error: 'cor sem correspondência na tabela' }
+      if (sample.value === null) {
+        return {
+          id: marker.id,
+          value: null,
+          error:
+            `cor sem correspondência na tabela: média ${rgbToHex(sample.mean)}, ` +
+            `distância ${sample.meanDistance.toFixed(1)} do gradiente (tolerância ${tolerance}), ` +
+            `${sample.onRamp} de ${sample.total} pixel(s) dentro da tolerância`,
+        }
       }
 
-      return { id: marker.id, value: match.value }
+      return { id: marker.id, value: sample.value }
     })
 
     const matched = results.filter(result => result.value !== null).length
